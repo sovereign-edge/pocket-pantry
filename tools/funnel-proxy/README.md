@@ -10,3 +10,8 @@ Tailscale network. Runs on a Mac that is on the same tailnet:
 4. In claude.ai: Settings → Connectors → Add custom connector, URL `https://<mac>.<tailnet>.ts.net/<secret>/mcp`.
 
 The secret path is the credential. The Mac must be awake and the phone must have Tailscale and the connector on.
+
+Testing from the Mac that runs the relay: MagicDNS resolves the Funnel hostname to the Mac's own tailnet address, so a
+plain `curl https://<mac>.<tailnet>.ts.net/...` loops back through the kernel and the TLS handshake is reset. Pin the
+ingress address instead (`dig +short <hostname>` from a non-MagicDNS resolver gives it):
+`curl --resolve <hostname>:443:<ingress-ip> https://<hostname>/nope/mcp` should return 404.
