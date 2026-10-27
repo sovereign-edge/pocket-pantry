@@ -11,7 +11,11 @@ Funnel gives this Mac a public URL; this relay sits behind it and:
 
 Config: ~/.config/pocket-pantry-funnel.json  {"secret": "...", "phone": "100.x.y.z:47634", "listen": 47640}
 """
-import json, os, re, secrets, socket, sys, threading
+import json, os, re, secrets, socket, sys, threading, time
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
 
 CONFIG = os.path.expanduser("~/.config/pocket-pantry-funnel.json")
 CLAUDE_JSON = os.path.expanduser("~/.claude.json")
@@ -94,8 +98,11 @@ def handle(client, cfg, auth):
         method, path, version = m.groups()
         prefix = "/" + cfg["secret"]
         if not (path == prefix + "/mcp" or path.startswith(prefix + "/mcp?")):
+            log(f"404 {method} {path[:40]!r}")
             respond(client, "404 Not Found", "not found")
             return
+        ua = next((l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("user-agent:")), "-")
+        log(f"relay {method} /<secret>/mcp ua={ua[:60]!r}")
         new_path = path[len(prefix):]
         headers = [l for l in lines[1:] if l and not l.lower().startswith(("host:", "authorization:"))]
         headers.append("Host: " + cfg["phone"])
@@ -110,6 +117,7 @@ def handle(client, cfg, auth):
         pump(upstream, client)
         t.join(timeout=1)
     except Exception as e:  # keep serving
+        log(f"502 phone not reachable: {e}")
         try:
             respond(client, "502 Bad Gateway", f"phone not reachable: {e}")
         except OSError:
