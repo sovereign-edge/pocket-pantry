@@ -104,9 +104,12 @@ def handle(client, cfg, auth):
         ua = next((l.split(":", 1)[1].strip() for l in lines[1:] if l.lower().startswith("user-agent:")), "-")
         log(f"relay {method} /<secret>/mcp ua={ua[:60]!r}")
         new_path = path[len(prefix):]
-        headers = [l for l in lines[1:] if l and not l.lower().startswith(("host:", "authorization:"))]
+        # One request per connection: only the first request on a connection is rewritten, so force both sides to
+        # close after it instead of letting the Funnel proxy reuse the connection for a request we'd relay raw.
+        headers = [l for l in lines[1:] if l and not l.lower().startswith(("host:", "authorization:", "connection:"))]
         headers.append("Host: " + cfg["phone"])
         headers.append("Authorization: " + auth)
+        headers.append("Connection: close")
         host, port = cfg["phone"].rsplit(":", 1)
         upstream = socket.create_connection((host, int(port)), timeout=15)
         upstream.sendall((f"{method} {new_path} {version}\r\n" + "\r\n".join(headers) + "\r\n\r\n").encode("latin-1") + rest)
