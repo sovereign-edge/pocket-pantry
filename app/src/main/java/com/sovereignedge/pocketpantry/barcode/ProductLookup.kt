@@ -88,6 +88,6 @@ class ProductLookup(private val repo: Repo) {
         const val TAG = "PantryScan"
         /** UPC-E, EAN-8, UPC-A, EAN-13 and GTIN-14 are all digits, 6 to 14 of them. */
         val RETAIL_CODE = Regex("""\d{6,14}""")
-        const val USER_AGENT = "PocketPantry/0.2 (Android; https://github.com/frenchtoastbig7-ux/pocket-pantry)"
+        const val USER_AGENT = "PocketPantry/0.2 (Android; https://github.com/sovereign-edge/pocket-pantry)"
     }
 }

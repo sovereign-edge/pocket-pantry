@@ -32,9 +32,9 @@ Anything neither knows you name once.
 
 ## Installing
 
-- **F-Droid client (Droid-ify, Neo Store, F-Droid)**: add the repo `https://frenchtoastbig7-ux.github.io/fdroid/repo`
+- **F-Droid client (Droid-ify, Neo Store, F-Droid)**: add the repo `https://fdroid.sovereignedgeinc.com/repo`
   and install Pocket Pantry; updates arrive through the client.
-- **Direct APK**: each release on the [Releases page](https://github.com/frenchtoastbig7-ux/pocket-pantry/releases)
+- **Direct APK**: each release on the [Releases page](https://github.com/sovereign-edge/pocket-pantry/releases)
   carries the signed APK.
 
 Release signing certificate (SHA-256):
