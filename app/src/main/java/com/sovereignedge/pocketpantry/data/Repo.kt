@@ -273,8 +273,14 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
         SyncTable.ALL.flatMap { child -> child.refs.values.filter { it.second == table.name }.map { child to it.first } }
 
     private fun hide(d: SQLiteDatabase, table: SyncTable, row: String, hlc: String, into: String?, work: Work) {
+        val before = hiddenMark(d, table.name, row)
         d.insertWithOnConflict("tombstones", null, cv("table_name" to table.name, "row_uuid" to row, "hlc" to hlc, "into_uuid" to into), SQLiteDatabase.CONFLICT_REPLACE)
-        val id = localIdOf(d, table.name, row) ?: return
+        val id = localIdOf(d, table.name, row) ?: run {
+            // Already hidden, but a newer delete changed where its children belong (a merge after a plain delete,
+            // or the reverse): the children placed by the old answer are looked at again.
+            if (before != null && before.second != into) recheckChildren(d, table, before.second, work)
+            return
+        }
         val children = childTables(table)
         val kids = children.flatMap { (child, col) -> d.rawQuery("SELECT uuid FROM ${child.name} WHERE $col=?", arrayOf("$id")).mapAll { child to it.getString(0) } }
         // Merged into another row: everything under this one moves there, including rows with no ops of their own
@@ -303,18 +309,44 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
             val parent = (state.values[field] as? String)?.let { resolve(d, ref.second, it) } ?: continue
             values.put(ref.first, localIdOf(d, ref.second, parent) ?: ensureRow(d, SyncTable.byName.getValue(ref.second), parent))
         }
-        if (values.size() > 0) d.update(table.name, values, "uuid=?", arrayOf(row))
         work.touched += table.bus
-        if (was == null) return
+        if (table.name == "prices" && !settlePricePlace(d, row, values)) return
+        if (values.size() > 0) d.update(table.name, values, "uuid=?", arrayOf(row))
         // Back after a delete: rows hidden only because this one was gone return too, and rows that had followed a
         // merge to another row are looked at again, since they belong here once more.
+        if (was != null) recheckChildren(d, table, was.second, work)
+    }
+
+    /**
+     * Rebuilds the rows whose place depends on a [table] row that just changed between hidden, merged and shown:
+     * the ones hidden for want of a parent, and the ones filed under [mergedInto], where a merge had sent them.
+     */
+    private fun recheckChildren(d: SQLiteDatabase, table: SyncTable, mergedInto: String?, work: Work) {
         for ((child, _) in childTables(table)) {
             d.rawQuery("SELECT row_uuid FROM tombstones WHERE table_name=? AND hlc=?", arrayOf(child.name, ORPHAN)).mapAll { it.getString(0) }.forEach { rebuild(d, child, it, work) }
         }
-        val mergedInto = was.second?.let { resolve(d, table.name, it) }?.let { localIdOf(d, table.name, it) } ?: return
+        val target = mergedInto?.let { resolve(d, table.name, it) }?.let { localIdOf(d, table.name, it) } ?: return
         for ((child, col) in childTables(table)) {
-            d.rawQuery("SELECT uuid FROM ${child.name} WHERE $col=?", arrayOf("$mergedInto")).mapAll { it.getString(0) }.forEach { rebuild(d, child, it, work) }
+            d.rawQuery("SELECT uuid FROM ${child.name} WHERE $col=?", arrayOf("$target")).mapAll { it.getString(0) }.forEach { rebuild(d, child, it, work) }
         }
+    }
+
+    /**
+     * A store has one price per barcode, but after two stores are merged two price rows can claim the same place.
+     * The one seen most recently stays (the uuid settles a tie), the same on every phone; the other is hidden the
+     * way a row without a parent is. Returns false when [row] is the one that gives way.
+     */
+    private fun settlePricePlace(d: SQLiteDatabase, row: String, values: ContentValues): Boolean {
+        val mine = d.rawQuery("SELECT store_id, barcode, seen_at FROM prices WHERE uuid=?", arrayOf(row)).firstOrNull { Triple(it.getLong(0), it.getString(1), it.getLong(2)) } ?: return true
+        val store = values.getAsLong("store_id") ?: mine.first
+        val barcode = values.getAsString("barcode") ?: mine.second
+        val seen = values.getAsLong("seen_at") ?: mine.third
+        val other = d.rawQuery("SELECT uuid, seen_at FROM prices WHERE store_id=? AND barcode=? AND uuid<>?", arrayOf("$store", barcode, row)).firstOrNull { it.getString(0) to it.getLong(1) } ?: return true
+        val wins = seen > other.second || (seen == other.second && row > other.first)
+        val loser = if (wins) other.first else row
+        d.insertWithOnConflict("tombstones", null, cv("table_name" to "prices", "row_uuid" to loser, "hlc" to ORPHAN, "into_uuid" to null), SQLiteDatabase.CONFLICT_REPLACE)
+        d.delete("prices", "uuid=?", arrayOf(loser))
+        return wins
     }
 
     /** Points the photo column at the winning photo, writing its file first if this phone doesn't have it yet. */
@@ -328,12 +360,18 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
                 val bytes = d.rawQuery("SELECT payload FROM ops WHERE op_id=?", arrayOf(opId)).firstOrNull { it.getString(0) }
                     ?.let { JSONObject(it).optString(PHOTO_FIELD) }?.takeIf { it.isNotEmpty() }
                     ?.let { try { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) } catch (e: IllegalArgumentException) { null } }
-                if (bytes != null) {
-                    val temp = java.io.File(photosDir, "$name.tmp")
+                // A photo this phone can't produce (its op is gone, or isn't valid base64) changes nothing: the row
+                // keeps the photo it shows rather than pointing at a file that isn't there.
+                    ?: return
+                val temp = java.io.File(photosDir, "$name.tmp")
+                try {
                     temp.writeBytes(bytes)
-                    if (!temp.renameTo(file)) temp.delete()
-                    work.files += file
+                    // Failing here rolls the transaction back, so the recipe keeps its old photo.
+                    if (!temp.renameTo(file)) throw java.io.IOException("could not store the recipe photo")
+                } finally {
+                    temp.delete()
                 }
+                work.files += file
             }
         }
         if (name == current) return

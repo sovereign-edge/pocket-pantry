@@ -208,4 +208,69 @@ class MergeDeviceTest {
         both()
         assertEquals(2, b.pastTrips().first().size)
     }
+
+    @Test
+    fun mergingStoresThatBothPricedABarcodeKeepsTheNewerPrice() = runBlocking {
+        a.seedOpsForExistingState()
+        b.seedOpsForExistingState()
+        both()
+        // The same barcode bought at each of the two "My grocery store"s, at different prices.
+        a.stores().first().forEachIndexed { i, store ->
+            val session = a.startSession(store.id).let { a.openSession(store.id).first()!! }
+            a.addCartLine(CartLine(0, session.id, "111", "Beans", 1.0 + i, 1.0, false))
+            assertTrue(a.checkout(session, stockInto = null))
+            Thread.sleep(5)
+        }
+        assertEquals(2, a.pricesFor("111").size)
+        a.mergeDuplicates()
+        both()
+        b.mergeDuplicates()
+        both()
+        for (repo in listOf(a, b)) {
+            assertEquals(1, repo.stores().first().size)
+            assertEquals(listOf(2.0), repo.pricesFor("111").map { it.price })
+            assertEquals(2, repo.pastTrips().first().size)
+        }
+    }
+
+    @Test
+    fun aMergeAndAPlainDeleteOfTheSameLocationAgreeInEitherOrder() = runBlocking {
+        b.dropDefaultsForJoin()
+        a.dropDefaultsForJoin()
+        var n = 0
+        fun op(time: Int, table: String, row: String, kind: String, fields: Map<String, Any?> = emptyMap()) =
+            Op("crafted-${++n}", "device-c", n.toLong(), "%013d-0000-device-c".format(time), table, row, kind, JSONObject().apply { fields.forEach { (k, v) -> put(k, v) } })
+        val setup = listOf(
+            op(1, "locations", "loc-keep", Op.SET, mapOf("name" to "Keep", "sort_order" to 0)),
+            op(2, "locations", "loc-dup", Op.SET, mapOf("name" to "Dup", "sort_order" to 1)),
+            op(3, "items", "item-1", Op.SET, mapOf("name" to "Jam", "quantity" to 1.0, "location" to "loc-dup", "added_at" to 1)),
+        )
+        val plain = op(5, "locations", "loc-dup", Op.DELETE)
+        val merge = op(6, "locations", "loc-dup", Op.DELETE, mapOf("into" to "loc-keep"))
+        a.applyRemote(setup); a.applyRemote(listOf(plain)); a.applyRemote(listOf(merge))
+        b.applyRemote(setup); b.applyRemote(listOf(merge)); b.applyRemote(listOf(plain))
+        for (repo in listOf(a, b)) {
+            assertEquals(listOf("Keep"), repo.locations().first().map { it.name })
+            assertEquals(listOf(listOf<Any?>("Jam", null, 1.0, "", "Keep")), repo.view())
+        }
+        // Two stores with a price each for one barcode; one store is merged into the other, and on A the second
+        // price only arrives after the merge. One price per store and barcode: the one seen last.
+        val stores = listOf(
+            op(10, "stores", "st-keep", Op.SET, mapOf("name" to "Shop", "tax_rate" to 0.0)),
+            op(11, "stores", "st-dup", Op.SET, mapOf("name" to "Shop", "tax_rate" to 0.0)),
+            op(12, "prices", "p-keep", Op.SET, mapOf("store" to "st-keep", "barcode" to "9", "price" to 1.0, "seen_at" to 10)),
+        )
+        val dupPrice = op(13, "prices", "p-dup", Op.SET, mapOf("store" to "st-dup", "barcode" to "9", "price" to 2.0, "seen_at" to 20))
+        val storeMerge = op(14, "stores", "st-dup", Op.DELETE, mapOf("into" to "st-keep"))
+        a.applyRemote(stores); a.applyRemote(listOf(storeMerge)); a.applyRemote(listOf(dupPrice))
+        b.applyRemote(stores + dupPrice); b.applyRemote(listOf(storeMerge))
+        for (repo in listOf(a, b)) {
+            assertEquals(listOf("Shop"), repo.stores().first().map { it.name })
+            assertEquals(listOf(2.0), repo.pricesFor("9").map { it.price })
+        }
+        // And when the plain delete is the newer one, the item goes on both.
+        val later = op(9, "locations", "loc-dup", Op.DELETE)
+        a.applyRemote(listOf(later)); b.applyRemote(listOf(later))
+        for (repo in listOf(a, b)) assertTrue(repo.itemsNow().isEmpty())
+    }
 }
