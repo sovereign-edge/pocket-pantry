@@ -18,9 +18,11 @@ import com.anthropic.models.beta.messages.BetaTextBlockParam
 import com.anthropic.models.beta.messages.MessageCreateParams
 import com.sovereignedge.pocketpantry.Settings
 import com.sovereignedge.pocketpantry.data.ChatMessage
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.jvm.optionals.getOrNull
@@ -80,17 +82,19 @@ class ClaudeService(private val settings: Settings) {
         withContext(Dispatchers.IO) {
             val response = client.beta().messages().createStreaming(params)
             coroutineScope {
-                val closer = launch {
+                // Start undispatched so the cancellation hook is installed before the first blocking hasNext() read.
+                val closer = launch(start = CoroutineStart.UNDISPATCHED) {
                     try {
                         awaitCancellation()
                     } finally {
-                        response.close()
+                        runCatching { response.close() }
                     }
                 }
                 try {
                     response.use { stream ->
                         val events = stream.stream().iterator()
                         while (events.hasNext()) {
+                            ensureActive()
                             val event = events.next()
                             accumulator.accumulate(event)
                             event.contentBlockStart().getOrNull()?.contentBlock()?.fallback()?.getOrNull()?.let {
@@ -102,6 +106,9 @@ class ClaudeService(private val settings: Settings) {
                             }
                         }
                     }
+                } catch (e: Exception) {
+                    ensureActive() // closing the response on cancel interrupts the read; surface cancellation, not an API error
+                    throw e
                 } finally {
                     closer.cancel()
                 }

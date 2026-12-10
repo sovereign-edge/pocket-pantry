@@ -118,6 +118,7 @@ fun BarcodeCamera(
     // would keep it (and the privacy indicator) running until the Activity stops.
     val boundProvider = remember { arrayOfNulls<ProcessCameraProvider>(1) }
     val active = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
     DisposableEffect(Unit) {
         onDispose {
             active.set(false)
@@ -127,31 +128,48 @@ fun BarcodeCamera(
         }
     }
 
-    AndroidView(
-        modifier = modifier.fillMaxSize(),
-        factory = { ctx ->
-            val previewView = PreviewView(ctx).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
-            val providerFuture = ProcessCameraProvider.getInstance(ctx)
-            providerFuture.addListener({
-                val provider = providerFuture.get()
-                val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
-                val analysis = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-                analysis.setAnalyzer(executor) { proxy ->
-                    analyze(proxy, scanner, lastSeen, cooldownMillis, currentPaused) { code ->
-                        // The result is delivered on the main thread a moment later; by then the scanner may be closed or paused.
-                        previewView.post { if (active.get() && !currentPaused) currentOnBarcode(code) }
+    Box(modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                val previewView = PreviewView(ctx).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
+                val providerFuture = ProcessCameraProvider.getInstance(ctx)
+                providerFuture.addListener({
+                    try {
+                        if (!active.get() || executor.isShutdown) return@addListener
+                        val provider = providerFuture.get()
+                        val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+                        val analysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+                        analysis.setAnalyzer(executor) { proxy ->
+                            analyze(proxy, scanner, lastSeen, cooldownMillis, currentPaused) { code ->
+                                // The result is delivered on the main thread a moment later; by then the scanner may be closed or paused.
+                                previewView.post { if (active.get() && !currentPaused) currentOnBarcode(code) }
+                            }
+                        }
+                        provider.unbindAll()
+                        if (!active.get() || executor.isShutdown) return@addListener // the scanner was closed before the camera finished opening
+                        boundProvider[0] = provider
+                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                    } catch (e: Exception) {
+                        android.util.Log.w("PantryScan", "camera setup failed", e)
+                        if (active.get()) {
+                            cameraError = "Camera couldn't be started (${e.message ?: e.javaClass.simpleName}). Close the scanner to enter items manually."
+                        }
                     }
+                }, ContextCompat.getMainExecutor(ctx))
+                previewView
+            },
+        )
+        cameraError?.let { msg ->
+            androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Text(msg, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyLarge)
                 }
-                provider.unbindAll()
-                if (executor.isShutdown) return@addListener // the scanner was closed before the camera finished opening
-                boundProvider[0] = provider
-                provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-            }, ContextCompat.getMainExecutor(ctx))
-            previewView
-        },
-    )
+            }
+        }
+    }
 }
 
 private val frames = java.util.concurrent.atomic.AtomicLong()

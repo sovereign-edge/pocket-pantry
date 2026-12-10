@@ -3,12 +3,14 @@ package com.sovereignedge.pocketpantry.sync
 import android.content.Context
 import android.util.Log
 import com.sovereignedge.pocketpantry.data.Repo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -126,9 +128,11 @@ class SyncManager(private val context: Context, val repo: Repo, val household: H
                 targets[peer.deviceId] = (targets[peer.deviceId] ?: emptyList()) + ordered
             }
             if (targets.isEmpty()) return "No other phone known yet. Join on the same Wi-Fi or add an address."
-            val results = targets.map { (dev, addrs) ->
-                scope.async { syncDevice(dev, addrs.distinct()) }
-            }.awaitAll()
+            val results = coroutineScope {
+                targets.map { (dev, addrs) ->
+                    async { syncDevice(dev, addrs.distinct()) }
+                }.awaitAll()
+            }
             // The same phone can be reached through discovery and a remembered address; report it once.
             val ok = results.filterNotNull().distinctBy { it.peerDevice }
             val summary = when {
@@ -149,6 +153,8 @@ class SyncManager(private val context: Context, val repo: Repo, val household: H
                 val result = client.sync(addr)
                 onExchanged(result, incoming = false, via = addr)
                 return result
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Protocol.HouseholdMismatch) {
                 Log.i("PantrySync", "$addr: ${e.message}")
             } catch (e: Exception) {

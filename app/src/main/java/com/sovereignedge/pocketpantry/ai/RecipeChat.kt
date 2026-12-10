@@ -14,7 +14,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -50,21 +52,29 @@ class RecipeChat(private val repo: Repo, private val settings: Settings, private
                 val system = systemPrompt(repo.itemsNow(), repo.locations().first(), repo.shoppingListNow())
                 var lastFlush = 0L
                 val text = claude.stream(system, history) { event ->
-                    when (event) {
-                        is ClaudeService.Event.Text -> {
-                            builder.append(event.delta)
-                            _state.value = _state.value.copy(draft = builder.toString())
-                            val now = System.currentTimeMillis()
-                            if (now - lastFlush > 400) {
-                                lastFlush = now
-                                repo.updateChat(assistantId, builder.toString())
+                    // Deliver state updates on the chat owner's dispatcher and drop anything from a stopped turn.
+                    val flushText = withContext(Dispatchers.Main.immediate) {
+                        if (job !== mine || !isActive) return@withContext null
+                        when (event) {
+                            is ClaudeService.Event.Text -> {
+                                builder.append(event.delta)
+                                _state.value = _state.value.copy(draft = builder.toString())
+                                val now = System.currentTimeMillis()
+                                if (now - lastFlush > 400) {
+                                    lastFlush = now
+                                    builder.toString()
+                                } else null
+                            }
+                            is ClaudeService.Event.Notice -> {
+                                _state.value = _state.value.copy(notice = event.text)
+                                null
                             }
                         }
-                        is ClaudeService.Event.Notice -> _state.value = _state.value.copy(notice = event.text)
                     }
+                    if (flushText != null && job === mine) repo.updateChat(assistantId, flushText)
                 }
                 repo.updateChat(assistantId, text.ifBlank { "(no reply)" })
-                _state.value = _state.value.copy(streaming = false, draft = "")
+                if (job === mine) _state.value = _state.value.copy(streaming = false, draft = "")
             } catch (e: CancellationException) {
                 // This request's own text and, below, only its own state: by the time a cancelled request gets
                 // here a newer one may already be running, and its draft and Stop button must be left alone.
@@ -78,14 +88,17 @@ class RecipeChat(private val repo: Repo, private val settings: Settings, private
                 }
                 throw e
             } catch (e: Exception) {
-                if (assistantId > 0 && _state.value.draft.isBlank()) repo.deleteChat(assistantId)
-                _state.value = State(error = ClaudeService.describe(e))
+                if (assistantId > 0 && builder.isBlank()) repo.deleteChat(assistantId)
+                if (job === mine) _state.value = State(error = ClaudeService.describe(e))
             }
         }
     }
 
     fun stop() {
-        job?.cancel()
+        val current = job
+        job = null
+        current?.cancel()
+        _state.value = State()
     }
 
     fun dismissMessages() {
