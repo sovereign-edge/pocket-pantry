@@ -119,6 +119,7 @@ class PantryDb(context: Context, name: String = "pantry.db") : SQLiteOpenHelper(
                 created_at INTEGER NOT NULL)"""
         )
         createSyncTables(db)
+        addBaselines(db)
         seedDefaults(db)
     }
 
@@ -154,6 +155,11 @@ class PantryDb(context: Context, name: String = "pantry.db") : SQLiteOpenHelper(
             // The store's tax rate when the trip was finished; null for trips finished before this existed.
             db.execSQL("ALTER TABLE cart_sessions ADD COLUMN tax_rate REAL")
         }
+        if (oldVersion < 7) {
+            // Rows are now rebuilt from their ops; see Baselines for why what is stored today is kept as the start.
+            addBaselines(db)
+            Baselines.snapshotAll(db)
+        }
     }
 
     private fun createSyncTables(db: SQLiteDatabase) {
@@ -179,6 +185,13 @@ class PantryDb(context: Context, name: String = "pantry.db") : SQLiteOpenHelper(
         db.execSQL("CREATE TABLE peers(device_id TEXT PRIMARY KEY, name TEXT NOT NULL, addrs TEXT NOT NULL, last_seen INTEGER NOT NULL, last_sync INTEGER)")
     }
 
+    private fun addBaselines(db: SQLiteDatabase) {
+        db.execSQL(Baselines.CREATE)
+        // tombstones lists the rows that are hidden: deleted (with the row they were merged into, if any), or,
+        // with an empty hlc, hidden because the row they belong to is deleted.
+        db.execSQL("ALTER TABLE tombstones ADD COLUMN into_uuid TEXT")
+    }
+
     private fun seedDefaults(db: SQLiteDatabase) {
         listOf("Pantry", "Counter", "Fridge", "Freezer").forEachIndexed { index, name ->
             db.execSQL("INSERT INTO locations(uuid, name, sort_order) VALUES(?, ?, ?)", arrayOf<Any>(UUID.randomUUID().toString(), name, index))
@@ -187,7 +200,7 @@ class PantryDb(context: Context, name: String = "pantry.db") : SQLiteOpenHelper(
     }
 
     companion object {
-        const val VERSION = 6
+        const val VERSION = 7
         val DEFAULT_LOCATIONS = listOf("Pantry", "Counter", "Fridge", "Freezer")
         const val DEFAULT_STORE = "My grocery store"
     }

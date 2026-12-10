@@ -27,7 +27,7 @@ request; the owner bumps it when releasing.
 ## Layout
 
 - `data/` SQLite schema (`PantryDb`, migrations in `onUpgrade`), `Repo` (all reads as Flows, all writes), and
-  `Sync.kt` (ops and hybrid logical clocks).
+  `Sync.kt` (ops and hybrid logical clocks), `Merge.kt` (how ops combine).
 - `sync/` household pairing code, encrypted frames, the sync protocol, LAN discovery (DNS-SD plus a UDP beacon), and
   the optional background service.
 - `bridge/` the Claude connector: an MCP server (Ktor + Kotlin MCP SDK) on the phone's Tailscale address, port 47634.
@@ -42,6 +42,9 @@ request; the owner bumps it when releasing.
   an `ALTER TABLE` in `onUpgrade` with a `VERSION` bump, and an entry in that table's `columns` map.
 - Both phones may run different versions for a while. Ops must stay readable by the previous release: add fields,
   don't rename or repurpose existing ones.
+- A row is rebuilt from all of its ops (`data/Merge.kt`, pure and unit-tested), never patched by the op that just
+  arrived, so both phones agree whatever order ops came in. Rows the log doesn't fully describe have a local
+  snapshot to fold onto (`data/Baselines.kt`). Change merge rules in `Merge.fold` and add a case to `MergeTest`.
 - Edits send only the fields that changed (see `upsertItem`), so two people editing different fields both win.
 
 ## Gotchas already paid for

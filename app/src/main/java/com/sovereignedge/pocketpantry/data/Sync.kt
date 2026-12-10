@@ -9,7 +9,10 @@ import java.util.UUID
  *
  * - `set`: [fields] is a map of column -> value; each field is last-writer-wins by [hlc].
  * - `delta`: [fields] holds one numeric column -> amount added (quantities), so concurrent changes both count.
- * - `delete`: tombstone; a later `set` from a device that hasn't seen the delete recreates the row.
+ * - `delete`: hides the row; a `set` with a later [hlc] brings it back as it was. A merge names the surviving row
+ *   in `into`.
+ *
+ * How ops combine is in [Merge]; a row is always rebuilt from all of its ops, so arrival order doesn't matter.
  */
 data class Op(
     val id: String,

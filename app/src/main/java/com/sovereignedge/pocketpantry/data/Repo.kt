@@ -85,42 +85,91 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
             ops += Op(Hlc.newId(), deviceId, ++localSeq, hlc.next(), table, row, kind, fields)
         }
 
-        fun set(table: String, row: String, fields: Map<String, Any?>) = op(table, row, Op.SET, JSONObject().apply { fields.forEach { (k, v) -> put(k, v ?: JSONObject.NULL) } })
-        fun delta(table: String, row: String, field: String, amount: Double) = op(table, row, Op.DELTA, JSONObject().put(field, amount))
-        fun delete(table: String, row: String) = op(table, row, Op.DELETE, JSONObject())
+        /** Counter values as they will be once the ops queued so far are applied. */
+        private val pendingSums = HashMap<String, Double>()
+
+        fun set(table: String, row: String, fields: Map<String, Any?>) {
+            fields.forEach { (k, v) -> if (v is Number) pendingSums["$table/$row/$k"] = v.toDouble() }
+            op(table, row, Op.SET, JSONObject().apply { fields.forEach { (k, v) -> put(k, v ?: JSONObject.NULL) } })
+        }
+
+        /**
+         * Adds [amount] to what the user sees, which never goes below zero. The stored sum can be below zero after
+         * two phones each used the last one; the op carries whatever takes the sum to the number the user ends up
+         * looking at, so taking 3 from 1 and then adding 2 leaves 2, here and on every other phone.
+         */
+        fun delta(table: String, row: String, field: String, amount: Double) {
+            val key = "$table/$row/$field"
+            val sum = pendingSums[key] ?: sumNow(d, SyncTable.byName.getValue(table), row, field)
+            val target = maxOf(0.0, maxOf(0.0, sum) + amount)
+            pendingSums[key] = target
+            if (target != sum) op(table, row, Op.DELTA, JSONObject().put(field, target - sum))
+        }
+
+        /** [into]: the row this one was merged into, so rows another phone still files under it follow it there. */
+        fun delete(table: String, row: String, into: String? = null) =
+            op(table, row, Op.DELETE, JSONObject().apply { if (into != null) put(Merge.INTO_FIELD, into) })
     }
 
-    /** Runs [build] to collect ops, applies them, and records them. */
-    private suspend fun commit(build: Tx.() -> Unit): Set<String> = withContext(Dispatchers.IO) {
-        val d = db
+    /** What one transaction of ops has touched so far. */
+    private class Work {
+        val dirty = LinkedHashSet<Pair<String, String>>()
         val touched = HashSet<String>()
-        d.beginTransaction()
-        try {
-            val tx = Tx(d).apply(build)
-            for (op in tx.ops) applyOp(d, op)?.let(touched::add)
-            d.setTransactionSuccessful()
-        } finally {
-            d.endTransaction()
-        }
-        touched
-    }.also { it.forEach(changes::tryEmit) }
+        /** Photo files written or no longer shown. Those no recipe points at once the transaction is over are removed. */
+        val files = HashSet<java.io.File>()
+    }
+
+    /** Runs [build] to collect ops, records them, and rebuilds the rows they belong to. */
+    private suspend fun commit(build: Tx.() -> Unit): Set<String> = applying { d, work ->
+        val tx = Tx(d).apply(build)
+        for (op in tx.ops) record(d, op, work)
+    }
 
     /** Applies ops from another device (already deduplicated by op id inside). Returns the bus keys that changed. */
-    suspend fun applyRemote(ops: List<Op>): Set<String> = withContext(Dispatchers.IO) {
+    suspend fun applyRemote(ops: List<Op>): Set<String> = applying { d, work ->
+        for (op in ops.sortedBy { it.hlc }) {
+            hlc.observe(op.hlc)
+            record(d, op, work)
+        }
+    }
+
+    private suspend fun applying(block: (SQLiteDatabase, Work) -> Unit): Set<String> = withContext(Dispatchers.IO) {
         val d = db
-        val touched = HashSet<String>()
+        val work = Work()
         d.beginTransaction()
         try {
-            for (op in ops.sortedBy { it.hlc }) {
-                hlc.observe(op.hlc)
-                applyOp(d, op)?.let(touched::add)
+            block(d, work)
+            for ((table, row) in work.dirty) rebuild(d, SyncTable.byName.getValue(table), row, work)
+            d.setTransactionSuccessful()
+        } finally {
+            try {
+                d.endTransaction()
+            } finally {
+                sweepPhotos(d, work.files)
+            }
+        }
+        work.touched
+    }.also { it.forEach(changes::tryEmit) }
+
+    /**
+     * Photo files change only around a transaction, never inside one that might still roll back: a new photo is
+     * written under a name of its own, and files are removed here, afterwards, when no recipe row names them. So a
+     * failed transaction leaves every recipe with the photo it had.
+     */
+    private fun sweepPhotos(d: SQLiteDatabase, files: Set<java.io.File>) {
+        if (files.isEmpty()) return
+        // In a transaction of its own so a write that is about to name one of these files can't interleave.
+        d.beginTransaction()
+        try {
+            for (file in files) {
+                val used = d.rawQuery("SELECT 1 FROM recipes WHERE photo=? LIMIT 1", arrayOf(file.name)).firstOrNull { true } ?: false
+                if (!used) file.delete()
             }
             d.setTransactionSuccessful()
         } finally {
             d.endTransaction()
         }
-        touched
-    }.also { it.forEach(changes::tryEmit) }
+    }
 
     /** Highest seq held per origin device: what we'd tell a peer we already have. */
     suspend fun cursors(): Map<String, Long> = read { d ->
@@ -157,81 +206,143 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
 
     suspend fun opCount(): Long = read { d -> d.rawQuery("SELECT COUNT(*) FROM ops", null).single { it.getLong(0) } }
 
-    /** Applies one op to state. Returns the bus key to notify, or null when the op was already known or ignored. */
-    private fun applyOp(d: SQLiteDatabase, op: Op): String? {
-        val table = SyncTable.byName[op.table] ?: return null
+    /** Stores one op and marks its row for [rebuild]. Ops already known, or for a table this version lacks, are ignored. */
+    private fun record(d: SQLiteDatabase, op: Op, work: Work) {
+        val table = SyncTable.byName[op.table] ?: return
+        val key = arrayOf(op.table, op.row)
+        // A row that is already there but that the log knows nothing about (older data, a default, a live cart being
+        // finished) is snapshotted first, or rebuilding it from this op alone would lose what it holds.
+        val covered = (d.rawQuery("SELECT 1 FROM ops WHERE table_name=? AND row_uuid=? LIMIT 1", key).firstOrNull { true } ?: false) ||
+            (d.rawQuery("SELECT 1 FROM baselines WHERE table_name=? AND row_uuid=?", key).firstOrNull { true } ?: false)
+        if (!covered) Baselines.snapshot(d, table, op.row)?.let { Baselines.save(d, op.table, op.row, it) }
         val inserted = d.insertWithOnConflict(
             "ops", null,
             cv("op_id" to op.id, "device" to op.device, "seq" to op.seq, "hlc" to op.hlc, "table_name" to op.table, "row_uuid" to op.row, "kind" to op.kind, "payload" to op.fields.toString()),
             SQLiteDatabase.CONFLICT_IGNORE,
         )
-        if (inserted == -1L) return null
-        when (op.kind) {
-            Op.DELETE -> {
-                val tomb = d.rawQuery("SELECT hlc FROM tombstones WHERE table_name=? AND row_uuid=?", arrayOf(op.table, op.row)).firstOrNull { it.getString(0) }
-                if (tomb == null || op.hlc > tomb) {
-                    d.insertWithOnConflict("tombstones", null, cv("table_name" to op.table, "row_uuid" to op.row, "hlc" to op.hlc), SQLiteDatabase.CONFLICT_REPLACE)
-                }
-                d.delete(op.table, "uuid=?", arrayOf(op.row))
-                d.delete("clocks", "table_name=? AND row_uuid=?", arrayOf(op.table, op.row))
-                if (op.table == "recipes") photoFileFor(op.row)?.delete()
-            }
-            Op.DELTA -> {
-                val field = op.fields.keys().asSequence().firstOrNull() ?: return null
-                val col = table.columns[field] ?: return null
-                d.execSQL("UPDATE ${op.table} SET $col = MAX(0, $col + ?) WHERE uuid = ?", arrayOf<Any>(op.fields.getDouble(field), op.row))
-            }
-            Op.SET -> {
-                val tomb = d.rawQuery("SELECT hlc FROM tombstones WHERE table_name=? AND row_uuid=?", arrayOf(op.table, op.row)).firstOrNull { it.getString(0) }
-                if (tomb != null && tomb > op.hlc) return null
-                if (tomb != null) d.delete("tombstones", "table_name=? AND row_uuid=?", arrayOf(op.table, op.row))
-                val exists = d.rawQuery("SELECT 1 FROM ${op.table} WHERE uuid=?", arrayOf(op.row)).firstOrNull { true } ?: false
-                if (!exists) ensureRow(d, table, op.row)
-                val values = ContentValues()
-                for (field in op.fields.keys()) {
-                    val clock = d.rawQuery("SELECT hlc FROM clocks WHERE table_name=? AND row_uuid=? AND field=?", arrayOf(op.table, op.row, field)).firstOrNull { it.getString(0) }
-                    if (clock != null && clock >= op.hlc) continue
-                    val raw = op.fields.get(field).takeUnless { it == JSONObject.NULL }
-                    val ref = table.refs[field]
-                    if (field == PHOTO_FIELD) {
-                        // The photo itself: write (or remove) the file and point the photo column at it.
-                        if (op.table != "recipes") continue
-                        val file = photoFileFor(op.row) ?: continue
-                        if (raw is String && raw.isNotEmpty()) {
-                            file.writeBytes(android.util.Base64.decode(raw, android.util.Base64.NO_WRAP))
-                            values.put("photo", file.name)
-                        } else {
-                            file.delete()
-                            values.putNull("photo")
-                        }
-                        d.insertWithOnConflict("clocks", null, cv("table_name" to op.table, "row_uuid" to op.row, "field" to "photo", "hlc" to op.hlc), SQLiteDatabase.CONFLICT_REPLACE)
-                    } else if (ref != null) {
-                        val (col, refTable) = ref
-                        val refUuid = raw as? String ?: continue
-                        values.put(col, localIdOf(d, refTable, refUuid) ?: ensureRow(d, SyncTable.byName.getValue(refTable), refUuid))
-                    } else {
-                        val col = table.columns[field] ?: continue
-                        // The photo column is a file name read back later; a peer must not be able to point it elsewhere.
-                        if (op.table == "recipes" && field == "photo" && raw != null && photoNamed(raw.toString()) == null) continue
-                        putValue(values, col, raw)
-                    }
-                    d.insertWithOnConflict("clocks", null, cv("table_name" to op.table, "row_uuid" to op.row, "field" to field, "hlc" to op.hlc), SQLiteDatabase.CONFLICT_REPLACE)
-                }
-                if (values.size() > 0) d.update(op.table, values, "uuid=?", arrayOf(op.row))
-            }
-        }
-        return table.bus
+        if (inserted != -1L) work.dirty += op.table to op.row
+    }
+
+    /** The row's state from its baseline, if it has one, and every op recorded since. */
+    private fun foldRow(d: SQLiteDatabase, table: SyncTable, row: String): RowState {
+        val base = d.rawQuery("SELECT state, mark FROM baselines WHERE table_name=? AND row_uuid=?", arrayOf(table.name, row))
+            .firstOrNull { RowState.fromJson(JSONObject(it.getString(0))) to it.getLong(1) }
+        val ops = d.rawQuery(
+            "SELECT op_id, device, seq, hlc, table_name, row_uuid, kind, payload FROM ops WHERE table_name=? AND row_uuid=? AND local_seq > ? ORDER BY hlc, op_id",
+            arrayOf(table.name, row, "${base?.second ?: 0L}"),
+        ).mapAll { Op(it.getString(0), it.getString(1), it.getLong(2), it.getString(3), it.getString(4), it.getString(5), it.getString(6), JSONObject(it.getString(7))) }
+        return Merge.fold(table, row, base?.first, ops)
+    }
+
+    /** A counter's stored sum (which can be below zero), or what the row shows when no op has touched it yet. */
+    private fun sumNow(d: SQLiteDatabase, table: SyncTable, row: String, field: String): Double {
+        (foldRow(d, table, row).values[field] as? Number)?.let { return it.toDouble() }
+        val col = table.columns[field] ?: return 0.0
+        return d.rawQuery("SELECT $col FROM ${table.name} WHERE uuid=?", arrayOf(row)).firstOrNull { it.getDouble(0) } ?: 0.0
     }
 
     /**
-     * The photo file for a recipe row, or null when the row id is not a plain id. Row ids arrive from other phones,
-     * and this one becomes part of a file name, so it must not be able to name anything outside [photosDir].
+     * Makes the stored row match its ops. The result depends only on which ops are known, not on the order they
+     * came in: a delete loses to any later set, a row whose parent is deleted is hidden with it, and both come back,
+     * complete, if the parent does.
      */
-    private fun photoFileFor(row: String): java.io.File? = if (SAFE_FILE_ROW.matches(row)) java.io.File(photosDir, "$row.jpg") else null
+    private fun rebuild(d: SQLiteDatabase, table: SyncTable, row: String, work: Work) {
+        val state = foldRow(d, table, row)
+        if (!state.known) return
+        if (!state.alive) return hide(d, table, row, state.tomb ?: return, state.into, work)
+        val orphaned = table.refs.any { (field, ref) -> (state.values[field] as? String)?.let { resolve(d, ref.second, it) == null } ?: false }
+        if (orphaned) hide(d, table, row, ORPHAN, null, work) else show(d, table, row, state, work)
+    }
+
+    /** The hlc and merge target recorded for a row that is hidden, or null when it isn't. */
+    private fun hiddenMark(d: SQLiteDatabase, table: String, row: String): Pair<String, String?>? =
+        d.rawQuery("SELECT hlc, into_uuid FROM tombstones WHERE table_name=? AND row_uuid=?", arrayOf(table, row)).firstOrNull { it.getString(0) to it.getStringOrNull(1) }
+
+    /** The row to file children of [uuid] under: itself, the row it was merged into, or null when it is simply gone. */
+    private fun resolve(d: SQLiteDatabase, table: String, uuid: String): String? {
+        var at = uuid
+        repeat(8) {
+            val mark = hiddenMark(d, table, at) ?: return at
+            at = mark.second ?: return null
+        }
+        return null
+    }
+
+    /** Tables with a reference to [table], with the column holding it. */
+    private fun childTables(table: SyncTable): List<Pair<SyncTable, String>> =
+        SyncTable.ALL.flatMap { child -> child.refs.values.filter { it.second == table.name }.map { child to it.first } }
+
+    private fun hide(d: SQLiteDatabase, table: SyncTable, row: String, hlc: String, into: String?, work: Work) {
+        d.insertWithOnConflict("tombstones", null, cv("table_name" to table.name, "row_uuid" to row, "hlc" to hlc, "into_uuid" to into), SQLiteDatabase.CONFLICT_REPLACE)
+        val id = localIdOf(d, table.name, row) ?: return
+        val children = childTables(table)
+        val kids = children.flatMap { (child, col) -> d.rawQuery("SELECT uuid FROM ${child.name} WHERE $col=?", arrayOf("$id")).mapAll { child to it.getString(0) } }
+        // Merged into another row: everything under this one moves there, including rows with no ops of their own
+        // (a cart in progress). Otherwise the children go with it.
+        val target = into?.let { resolve(d, table.name, it) }?.takeIf { it != row }?.let { localIdOf(d, table.name, it) ?: ensureRow(d, table, it) }
+        if (target != null) for ((child, col) in children) d.execSQL("UPDATE OR IGNORE ${child.name} SET $col=? WHERE $col=?", arrayOf<Any>(target, id))
+        for ((child, uuid) in kids) rebuild(d, child, uuid, work)
+        if (table.name == "recipes") d.rawQuery("SELECT photo FROM recipes WHERE uuid=?", arrayOf(row)).firstOrNull { it.getStringOrNull(0) }?.let { photoNamed(it) }?.let { work.files += it }
+        d.delete(table.name, "uuid=?", arrayOf(row))
+        work.touched += table.bus
+        children.forEach { work.touched += it.first.bus }
+    }
+
+    private fun show(d: SQLiteDatabase, table: SyncTable, row: String, state: RowState, work: Work) {
+        val was = hiddenMark(d, table.name, row)
+        if (was != null) d.delete("tombstones", "table_name=? AND row_uuid=?", arrayOf(table.name, row))
+        ensureRow(d, table, row)
+        val values = ContentValues()
+        for ((field, col) in table.columns) {
+            if (!state.values.containsKey(field)) continue
+            val value = state.values[field]
+            if (table.name == "recipes" && field == "photo") putPhoto(d, row, state, values, work)
+            else putValue(values, col, if (field in state.counted && value is Number) maxOf(0.0, value.toDouble()) else value)
+        }
+        for ((field, ref) in table.refs) {
+            val parent = (state.values[field] as? String)?.let { resolve(d, ref.second, it) } ?: continue
+            values.put(ref.first, localIdOf(d, ref.second, parent) ?: ensureRow(d, SyncTable.byName.getValue(ref.second), parent))
+        }
+        if (values.size() > 0) d.update(table.name, values, "uuid=?", arrayOf(row))
+        work.touched += table.bus
+        if (was == null) return
+        // Back after a delete: rows hidden only because this one was gone return too, and rows that had followed a
+        // merge to another row are looked at again, since they belong here once more.
+        for ((child, _) in childTables(table)) {
+            d.rawQuery("SELECT row_uuid FROM tombstones WHERE table_name=? AND hlc=?", arrayOf(child.name, ORPHAN)).mapAll { it.getString(0) }.forEach { rebuild(d, child, it, work) }
+        }
+        val mergedInto = was.second?.let { resolve(d, table.name, it) }?.let { localIdOf(d, table.name, it) } ?: return
+        for ((child, col) in childTables(table)) {
+            d.rawQuery("SELECT uuid FROM ${child.name} WHERE $col=?", arrayOf("$mergedInto")).mapAll { it.getString(0) }.forEach { rebuild(d, child, it, work) }
+        }
+    }
+
+    /** Points the photo column at the winning photo, writing its file first if this phone doesn't have it yet. */
+    private fun putPhoto(d: SQLiteDatabase, row: String, state: RowState, values: ContentValues, work: Work) {
+        val current = d.rawQuery("SELECT photo FROM recipes WHERE uuid=?", arrayOf(row)).firstOrNull { it.getStringOrNull(0) }
+        val name = (state.values["photo"] as? String)?.takeIf { photoNamed(it) != null }
+        val opId = state.photoOp
+        if (name != null && opId != null) {
+            val file = photoNamed(name)!!
+            if (!file.exists()) {
+                val bytes = d.rawQuery("SELECT payload FROM ops WHERE op_id=?", arrayOf(opId)).firstOrNull { it.getString(0) }
+                    ?.let { JSONObject(it).optString(PHOTO_FIELD) }?.takeIf { it.isNotEmpty() }
+                    ?.let { try { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) } catch (e: IllegalArgumentException) { null } }
+                if (bytes != null) {
+                    val temp = java.io.File(photosDir, "$name.tmp")
+                    temp.writeBytes(bytes)
+                    if (!temp.renameTo(file)) temp.delete()
+                    work.files += file
+                }
+            }
+        }
+        if (name == current) return
+        current?.let { photoNamed(it) }?.let { work.files += it }
+        if (name == null) values.putNull("photo") else values.put("photo", name)
+    }
 
     /** The file a stored photo name refers to, or null unless it is exactly `<plain id>.jpg` inside [photosDir]. */
-    private fun photoNamed(name: String): java.io.File? =
-        if (name.endsWith(".jpg") && SAFE_FILE_ROW.matches(name.removeSuffix(".jpg"))) java.io.File(photosDir, name) else null
+    private fun photoNamed(name: String): java.io.File? = if (Merge.safePhotoName(name)) java.io.File(photosDir, name) else null
 
     /** Inserts a row with defaults (and placeholder parents for required references) so a later set can fill it. */
     private fun ensureRow(d: SQLiteDatabase, table: SyncTable, uuid: String): Long {
@@ -266,45 +377,39 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
     }
 
     /**
-     * Creates ops for rows that have none yet (data from before the household existed), so they replicate.
-     * Safe to call repeatedly.
+     * Creates ops for what the log doesn't hold yet (data from before the household existed), so it replicates:
+     * whole rows that have no ops, and the missing fields of rows that only ever had some of theirs written, such as
+     * an old item that was renamed or counted down but never created through the log. Safe to call repeatedly.
      */
     suspend fun seedOpsForExistingState() = commit {
-        fun seed(table: SyncTable, selectFields: String, map: (Cursor) -> Map<String, Any?>) {
-            d.rawQuery("SELECT uuid, $selectFields FROM ${table.name} WHERE uuid NOT IN (SELECT row_uuid FROM ops WHERE table_name=?)", arrayOf(table.name))
-                .mapAll { it.getString(0) to map(it) }
-                .forEach { (uuid, fields) -> set(table.name, uuid, fields) }
-        }
-        seed(SyncTable.byName.getValue("locations"), "name, sort_order") { mapOf("name" to it.getString(1), "sort_order" to it.getInt(2)) }
-        seed(SyncTable.byName.getValue("stores"), "name, tax_rate") { mapOf("name" to it.getString(1), "tax_rate" to it.getDouble(2)) }
-        seed(SyncTable.byName.getValue("items"), "$ITEM_COLS, (SELECT uuid FROM locations WHERE id = location_id)") { c ->
-            val item = c.toItem(offset = 1)
-            itemFields(item, c.getString(ITEM_COL_COUNT + 1))
-        }
-        seed(SyncTable.byName.getValue("products"), "barcode, name, brand, quantity_text, source, updated_at, category") {
-            mapOf("barcode" to it.getString(1), "name" to it.getString(2), "brand" to it.getStringOrNull(3), "quantity_text" to it.getStringOrNull(4), "source" to it.getString(5), "updated_at" to it.getLong(6), "category" to it.getStringOrNull(7))
-        }
-        seed(SyncTable.byName.getValue("prices"), "(SELECT uuid FROM stores WHERE id = store_id), barcode, price, seen_at") {
-            mapOf("store" to it.getString(1), "barcode" to it.getString(2), "price" to it.getDouble(3), "seen_at" to it.getLong(4))
-        }
-        d.rawQuery("SELECT uuid, (SELECT uuid FROM stores WHERE id = store_id), started_at, finished_at, tax_rate FROM cart_sessions WHERE finished_at IS NOT NULL AND uuid NOT IN (SELECT row_uuid FROM ops WHERE table_name='cart_sessions')", null)
-            .mapAll { listOf(it.getString(0), it.getString(1), it.getLong(2), it.getLong(3), if (it.isNull(4)) null else it.getDouble(4)) }
-            .forEach { (uuid, store, started, finished, taxRate) ->
-                // The recorded rate travels with the trip; older trips have none and keep falling back to the store's.
-                set("cart_sessions", uuid as String, mapOf("store" to store, "started_at" to started, "finished_at" to finished) + (if (taxRate != null) mapOf("tax_rate" to taxRate) else emptyMap()))
+        for (table in SyncTable.ALL) {
+            val where = when (table.name) {
+                // The live cart is local to this phone; only finished trips are shared.
+                "cart_sessions" -> "finished_at IS NOT NULL"
+                "cart_lines" -> "session_id IN (SELECT id FROM cart_sessions WHERE finished_at IS NOT NULL)"
+                else -> "1"
             }
-        d.rawQuery("SELECT l.uuid, s.uuid, l.barcode, l.name, l.unit_price, l.qty, l.taxable FROM cart_lines l JOIN cart_sessions s ON s.id = l.session_id WHERE s.finished_at IS NOT NULL AND l.uuid NOT IN (SELECT row_uuid FROM ops WHERE table_name='cart_lines')", null)
-            .mapAll { c -> c.getString(0) to mapOf("session" to c.getString(1), "barcode" to c.getStringOrNull(2), "name" to c.getString(3), "unit_price" to c.getDouble(4), "qty" to c.getDouble(5), "taxable" to c.getInt(6)) }
-            .forEach { (uuid, fields) -> set("cart_lines", uuid, fields) }
-        seed(SyncTable.byName.getValue("shopping_list"), "name, quantity_text, barcode, checked, created_at") {
-            mapOf("name" to it.getString(1), "quantity_text" to it.getString(2), "barcode" to it.getStringOrNull(3), "checked" to it.getInt(4), "created_at" to it.getLong(5))
-        }
-        seed(SyncTable.byName.getValue("recipes"), "title, body, prompt, created_at, rating, photo") {
-            val fields = mutableMapOf<String, Any?>("title" to it.getString(1), "body" to it.getString(2), "prompt" to it.getString(3), "created_at" to it.getLong(4), "rating" to it.getInt(5))
-            // The photo op went with the old log; without this a newly joined phone gets the recipe but no picture.
-            val photo = it.getStringOrNull(6)?.let { name -> photoNamed(name) }?.takeIf { f -> f.isFile }
-            if (photo != null) fields[PHOTO_FIELD] = android.util.Base64.encodeToString(photo.readBytes(), android.util.Base64.NO_WRAP)
-            fields
+            val creation = CREATION.getValue(table.name)
+            for (uuid in d.rawQuery("SELECT uuid FROM ${table.name} WHERE $where AND uuid NOT LIKE 'placeholder:%'", null).mapAll { it.getString(0) }) {
+                val state = foldRow(d, table, uuid)
+                // Created through the log: every phone has the same row already. Fields added in later versions have
+                // no op, but they hold the same default everywhere, and sending ours could overwrite a newer value.
+                if (state.clocks.keys.containsAll(creation)) continue
+                val stored = Baselines.snapshot(d, table, uuid) ?: continue
+                val fields = HashMap<String, Any?>()
+                for ((field, value) in stored.values) {
+                    if (field in state.clocks || field == "photo") continue
+                    // Trips finished before the rate was recorded have none and keep falling back to the store's.
+                    if (field == "tax_rate" && table.name == "cart_sessions" && value == null) continue
+                    fields[field] = value
+                }
+                if (table.name == "recipes" && PHOTO_FIELD !in state.clocks) {
+                    // Without this a newly joined phone gets the recipe but no picture.
+                    val photo = (stored.values["photo"] as? String)?.let { photoNamed(it) }?.takeIf { it.isFile }
+                    if (photo != null) fields[PHOTO_FIELD] = android.util.Base64.encodeToString(photo.readBytes(), android.util.Base64.NO_WRAP)
+                }
+                if (fields.isNotEmpty()) set(table.name, uuid, fields)
+            }
         }
     }
 
@@ -334,7 +439,7 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
                 for (dup in group.drop(1)) {
                     d.rawQuery("SELECT uuid FROM items WHERE location_id=?", arrayOf("${dup.first}")).mapAll { it.getString(0) }
                         .forEach { set("items", it, mapOf("location" to keep.second)) }
-                    delete("locations", dup.second)
+                    delete("locations", dup.second, into = keep.second)
                     merged++
                 }
             }
@@ -361,7 +466,7 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
                             if (open) d.update("cart_sessions", cv("store_id" to keep.first), "uuid=?", arrayOf(uuid)) // live cart: local only
                             else set("cart_sessions", uuid, mapOf("store" to keep.second))
                         }
-                    delete("stores", dup.second)
+                    delete("stores", dup.second, into = keep.second)
                     merged++
                 }
             }
@@ -447,6 +552,7 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
         if (!d.isPristineNow()) return@write false
         d.delete("locations", null, null)
         d.delete("stores", null, null)
+        d.delete("baselines", null, null)
         true
     }
 
@@ -487,6 +593,8 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
         d.delete("ops", null, null)
         d.delete("clocks", null, null)
         d.delete("tombstones", null, null)
+        // With the log gone every row is as good as new: each gets a fresh baseline when its next op is recorded.
+        d.delete("baselines", null, null)
         keepSeqFloor()
     }
 
@@ -604,10 +712,11 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
         val targets = if (stockInto == null) emptyMap() else stockTargets(tripLines(session.id), stockInto, autoSort)
         var finished = false
         commit {
-            val open = d.rawQuery("SELECT 1 FROM cart_sessions WHERE id=? AND finished_at IS NULL", arrayOf("${session.id}")).firstOrNull { true } ?: false
-            if (!open) return@commit
-            if (stockInto != null) stock(d.cartLinesNow(session.id)) { targets[it] ?: stockInto }
-            finish(session)
+            // Read here, inside the transaction, not taken from the caller: merging duplicate stores moves an open
+            // trip to the surviving store, and a copy from before that would name a store that no longer exists.
+            val stored = d.openSessionById(session.id) ?: return@commit
+            if (stockInto != null) stock(d.cartLinesNow(stored.id)) { targets[it] ?: stockInto }
+            finish(stored)
             finished = true
         }
         return finished
@@ -755,8 +864,16 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
             arrayOf("$sessionId"),
         ).mapAll { CartLine(it.getLong(0), it.getLong(1), it.getStringOrNull(2), it.getString(3), it.getDouble(4), it.getDouble(5), it.getInt(6) == 1) }
 
-    /** Adds a line, or bumps the quantity when the same barcode is already in the cart at the same price and tax treatment. */
+    /** Limits a cart-line statement to trips that are still open, checked in the same transaction as the write. */
+    private val inOpenSession = "session_id IN (SELECT id FROM cart_sessions WHERE finished_at IS NULL)"
+
+    /**
+     * Adds a line, or bumps the quantity when the same barcode is already in the cart at the same price and tax
+     * treatment. Returns 0 and writes nothing when the trip has been finished or removed in the meantime: a finished
+     * trip is published to the household, and a line slipped in afterwards would exist on this phone only.
+     */
     suspend fun addCartLine(line: CartLine): Long = write(T_CART) { d ->
+        d.openSessionById(line.sessionId) ?: return@write 0L
         val same = line.barcode?.let { bc ->
             d.rawQuery(
                 "SELECT id FROM cart_lines WHERE session_id=? AND barcode=? AND unit_price=? AND taxable=? LIMIT 1",
@@ -781,22 +898,26 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
         d.update(
             "cart_lines",
             cv("name" to line.name.trim(), "unit_price" to line.unitPrice, "qty" to line.qty, "taxable" to if (line.taxable) 1 else 0),
-            "id=?", arrayOf("${line.id}"),
+            "id=? AND $inOpenSession", arrayOf("${line.id}"),
         )
     }
 
     /** Adds [delta] to the stored quantity (not to a copy a screen is holding) and removes the line when nothing is left. */
     suspend fun changeCartLineQty(id: Long, delta: Double) = write(T_CART) { d ->
-        d.execSQL("UPDATE cart_lines SET qty = qty + ? WHERE id = ?", arrayOf<Any>(delta, id))
-        d.delete("cart_lines", "id=? AND qty <= 0", arrayOf("$id"))
+        d.execSQL("UPDATE cart_lines SET qty = qty + ? WHERE id = ? AND $inOpenSession", arrayOf<Any>(delta, id))
+        d.delete("cart_lines", "id=? AND qty <= 0 AND $inOpenSession", arrayOf("$id"))
     }
 
-    suspend fun deleteCartLine(id: Long) = write(T_CART) { d -> d.delete("cart_lines", "id=?", arrayOf("$id")) }
+    suspend fun deleteCartLine(id: Long) = write(T_CART) { d -> d.delete("cart_lines", "id=? AND $inOpenSession", arrayOf("$id")) }
 
-    suspend fun clearCart(sessionId: Long) = write(T_CART) { d -> d.delete("cart_lines", "session_id=?", arrayOf("$sessionId")) }
+    suspend fun clearCart(sessionId: Long) = write(T_CART) { d -> d.delete("cart_lines", "session_id=? AND $inOpenSession", arrayOf("$sessionId")) }
 
     /** Closes the trip, remembers each barcode's price at this store, and publishes the trip to the household. */
-    suspend fun finishSession(session: CartSession) = commit { finish(session) }
+    suspend fun finishSession(session: CartSession) = commit { d.openSessionById(session.id)?.let { finish(it) } }
+
+    /** The trip as stored, if it is still open. Callers hold a copy from a screen; the store may have been merged away since. */
+    private fun SQLiteDatabase.openSessionById(id: Long): CartSession? =
+        rawQuery("SELECT id, store_id, started_at, finished_at FROM cart_sessions WHERE id=? AND finished_at IS NULL", arrayOf("$id")).firstOrNull { it.toSession() }
 
     private fun Tx.finish(session: CartSession) {
         val now = System.currentTimeMillis()
@@ -944,7 +1065,7 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
      */
     suspend fun wipe(): Boolean {
         write(*ALL_TABLES) { d ->
-            listOf("chat_messages", "recipes", "shopping_list", "cart_lines", "cart_sessions", "prices", "stores", "products", "items", "locations", "ops", "clocks", "tombstones", "peers").forEach {
+            listOf("chat_messages", "recipes", "shopping_list", "cart_lines", "cart_sessions", "prices", "stores", "products", "items", "locations", "ops", "clocks", "tombstones", "baselines", "peers").forEach {
                 d.delete(it, null, null)
             }
             keepSeqFloor()
@@ -996,7 +1117,16 @@ class Repo(context: Context, val deviceId: String, dbName: String = "pantry.db",
         const val ITEM_COLS = "id, name, barcode, brand, quantity, unit, size, location_id, expires_on, notes, low_threshold, added_at, updated_at"
         const val ITEM_COL_COUNT = 13
         /** Op field carrying a recipe photo as base64 JPEG; applied to a file, not a column. */
-        const val PHOTO_FIELD = "photo_b64"
+        const val PHOTO_FIELD = Merge.PHOTO_FIELD
+        /** Marks a row hidden only because the row it belongs to is deleted. */
+        const val ORPHAN = ""
+        /** Fields every op that creates a row writes. A row whose log lacks any of them predates the log in part. */
+        val CREATION = mapOf(
+            "locations" to setOf("name", "sort_order"), "items" to setOf("name", "quantity", "location", "added_at"),
+            "products" to setOf("barcode", "name"), "stores" to setOf("name", "tax_rate"), "prices" to setOf("store", "barcode", "price", "seen_at"),
+            "cart_sessions" to setOf("store", "started_at", "finished_at"), "cart_lines" to setOf("session", "name", "unit_price", "qty"),
+            "shopping_list" to setOf("name", "created_at"), "recipes" to setOf("title", "body", "created_at"),
+        )
         /** Row ids allowed to become part of a file name: uuid-shaped, no separators or dots. */
         val SAFE_FILE_ROW = Regex("[A-Za-z0-9-]{1,64}")
         const val K_SEQ_FLOOR = "seq_floor"
